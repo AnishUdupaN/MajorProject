@@ -14,6 +14,7 @@ from core.constants import (
     CONFIG_KEY_SPLIT_COMMAND,
     CONFIG_KEYS,
 )
+from core.dashboard import printlog
 
 
 @dataclass
@@ -25,10 +26,10 @@ class Config:
     merge_command: str
     max_nodes: int
     min_nodes: int = 1
-    on_high_usage: str = "kill"
+    on_high_usage: str = "throttle"
     long_runnable: bool = False
-    cpu_threshold_percent: float = 20.0
-    cpu_threshold_seconds: float = 20.0
+    cpu_threshold_percent: float = 70.0
+    cpu_threshold_seconds: float = 10.0
     nice_initial: int = 5
     nice_step: int = 5
     nice_max: int = 19
@@ -39,8 +40,9 @@ class Config:
     binary_name: str = ""
     binaries_directory: str = "binaries"
     require_binary: bool = False
-    resource_type: str = "auto"
+    resource_type: str = "multi_core"
     min_vram_mb: int = 0
+    part_extension: str = ""
 
     @property
     def min_devices(self) -> int:
@@ -158,9 +160,12 @@ def load_config(config_path: str) -> Config:
         "min_nodes", fallback=section.getint("min_devices", fallback=1)
     )
 
-    on_high_usage = section.get("on_high_usage", "kill").strip().lower()
+    on_high_usage = section.get("on_high_usage", "throttle").strip().lower()
     if on_high_usage not in ("kill", "throttle"):
-        on_high_usage = "kill"
+        printlog(
+            f"[WARNING] Unrecognized on_high_usage={on_high_usage!r} in {config_path}; falling back to 'throttle'"
+        )
+        on_high_usage = "throttle"
 
     return Config(
         split_command=section[CONFIG_KEY_SPLIT_COMMAND].strip(),
@@ -170,8 +175,8 @@ def load_config(config_path: str) -> Config:
         min_nodes=min_nodes,
         on_high_usage=on_high_usage,
         long_runnable=section.getboolean("long_runnable", fallback=False),
-        cpu_threshold_percent=section.getfloat("cpu_threshold_percent", fallback=20.0),
-        cpu_threshold_seconds=section.getfloat("cpu_threshold_seconds", fallback=20.0),
+        cpu_threshold_percent=section.getfloat("cpu_threshold_percent", fallback=70.0),
+        cpu_threshold_seconds=section.getfloat("cpu_threshold_seconds", fallback=10.0),
         nice_initial=section.getint("nice_initial", fallback=5),
         nice_step=section.getint("nice_step", fallback=5),
         nice_max=section.getint("nice_max", fallback=19),
@@ -187,8 +192,9 @@ def load_config(config_path: str) -> Config:
         binary_name=section.get("binary_name", "").strip(),
         binaries_directory=section.get("binaries_directory", "binaries").strip(),
         require_binary=section.getboolean("require_binary", fallback=False),
-        resource_type=section.get("resource_type", "auto").strip().lower(),
+        resource_type=section.get("resource_type", "multi_core").strip().lower(),
         min_vram_mb=section.getint("min_vram_mb", fallback=0),
+        part_extension=section.get("part_extension", "").strip(),
         split_command_macos=section.get("split_command_macos", "").strip(),
         split_command_linux=section.get("split_command_linux", "").strip(),
         execute_command_macos=section.get("execute_command_macos", "").strip(),
