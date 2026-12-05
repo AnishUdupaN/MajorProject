@@ -41,7 +41,7 @@ def handle_no_spare_nodes_recovery(
     dashboard: StatusDashboard | None = None,
     config: Config | None = None,
 ) -> tuple[str, socket.socket, FileTransferDaemon]:
-    """When no spare nodes are available, ask user to (k)ill task, (w)ait 1 minute for new nodes, (r)eassign to a healthy node when finished, or (b)oth."""
+    """When no spare nodes are available, ask user to (k)ill task, (w)ait 2 minutes for new nodes, (r)eassign to a healthy node when finished, or (b)oth."""
     printlog(
         f"\n[RECOVERY ALERT] Node {failed_ip} failed and no spare nodes are available for recovery."
     )
@@ -266,8 +266,12 @@ def handle_no_spare_nodes_recovery(
                 )
                 return found_spare_ip, spare_connection, daemon
             else:
-                print("\n[TIMEOUT] 60 seconds elapsed and no new nodes connected.")
-                printlog("[RECOVERY TIMEOUT] 60s elapsed without new nodes.")
+                print(
+                    f"\n[TIMEOUT] {int(wait_timeout)}s elapsed and no new nodes connected."
+                )
+                printlog(
+                    f"[RECOVERY TIMEOUT] {int(wait_timeout)}s elapsed without new nodes."
+                )
 
         elif choice == "r":
             print(
@@ -400,8 +404,10 @@ def handle_no_spare_nodes_recovery(
                 try:
                     updated_mapping = swap_device_ip(failed_ip, reassigned_ip)
                     printlog(f"[FAILOVER] Updated devices.json: {updated_mapping}")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    printlog(
+                        f"[FAILOVER WARNING] Failed to update devices.json ({failed_ip} -> {reassigned_ip}): {exc}"
+                    )
 
                 reassigned_conn = worker_pool.get_connection(reassigned_ip)
                 if dashboard:
@@ -545,8 +551,10 @@ def handle_no_spare_nodes_recovery(
                                         executing=False,
                                         sending=False,
                                     )
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            printlog(
+                                f"[SOCKET ERROR] Node {a_ip} error during wait: {exc}"
+                            )
 
                 for active_ip, task in list(active_tasks.items()):
                     if task.get("exec_finished") and not task.get(
@@ -577,10 +585,10 @@ def handle_no_spare_nodes_recovery(
 
             if not found_spare_ip and not reassigned_ip:
                 print(
-                    "\n[TIMEOUT] 60s elapsed with no new nodes. Falling back to waiting for healthy node to finish..."
+                    f"\n[TIMEOUT] {int(wait_timeout)}s elapsed with no new nodes. Falling back to waiting for healthy node to finish..."
                 )
                 printlog(
-                    "[RECOVERY FALLBACK] Falling back to waiting for healthy node to finish."
+                    f"[RECOVERY FALLBACK] {int(wait_timeout)}s elapsed without new nodes; falling back to waiting for healthy node to finish."
                 )
 
                 while True:
@@ -637,8 +645,10 @@ def handle_no_spare_nodes_recovery(
                                 msg = receive_json_message(sock)
                                 if msg.get("type") == "finished":
                                     t["exec_finished"] = True
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                printlog(
+                                    f"[SOCKET ERROR] Node {a_ip} error during fallback wait: {exc}"
+                                )
 
                     for active_ip, task in list(active_tasks.items()):
                         if task.get("exec_finished") and not task.get(
@@ -694,8 +704,11 @@ def handle_no_spare_nodes_recovery(
                 )
                 try:
                     updated_mapping = swap_device_ip(failed_ip, reassigned_ip)
-                except Exception:
-                    pass
+                    printlog(f"[FAILOVER] Updated devices.json: {updated_mapping}")
+                except Exception as exc:
+                    printlog(
+                        f"[FAILOVER WARNING] Failed to update devices.json ({failed_ip} -> {reassigned_ip}): {exc}"
+                    )
                 reassigned_conn = worker_pool.get_connection(reassigned_ip)
                 if dashboard:
                     dashboard.update_node(
@@ -795,6 +808,7 @@ def reassign_task_to_spare_node(
         ready_nodes, _ = check_and_distribute_binaries(
             [spare_ip], worker_pool, config, master_ip_address, dashboard
         )
+        split_cmd = config.get_split_command() if config else ""
         if spare_ip not in ready_nodes:
             printlog(
                 f"[FAILOVER] Spare node {spare_ip} failed binary handshake."
@@ -802,7 +816,11 @@ def reassign_task_to_spare_node(
             return handle_no_spare_nodes_recovery(
                 failed_ip,
                 node_index,
-                part_filename_for_node(node_index),
+                part_filename_for_node(
+                    node_index,
+                    split_command=split_cmd,
+                    parts_directory=parts_directory,
+                ),
                 spare_nodes,
                 worker_pool,
                 active_tasks if active_tasks is not None else {},
@@ -812,7 +830,11 @@ def reassign_task_to_spare_node(
                 config=config,
             )
 
-        part_filename = part_filename_for_node(node_index)
+        part_filename = part_filename_for_node(
+            node_index,
+            split_command=split_cmd,
+            parts_directory=parts_directory,
+        )
 
         if dashboard:
             dashboard.update_node(
@@ -845,7 +867,11 @@ def reassign_task_to_spare_node(
         return handle_no_spare_nodes_recovery(
             failed_ip,
             node_index,
-            part_filename_for_node(node_index),
+            part_filename_for_node(
+                node_index,
+                split_command=config.get_split_command() if config else "",
+                parts_directory=parts_directory,
+            ),
             spare_nodes,
             worker_pool,
             active_tasks if active_tasks is not None else {},
