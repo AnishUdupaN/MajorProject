@@ -267,6 +267,30 @@ def run_master() -> None:
                 timeout_seconds = 300.0
                 deadline = start_time + timeout_seconds
 
+                discovery_active = True
+
+                def _resort_discovery_nodes() -> None:
+                    if not discovery_active:
+                        return
+                    with worker_pool.lock:
+                        ips = list(worker_pool.connections.keys())
+                        tel = dict(worker_pool.worker_telemetry)
+                    ranked = rank_workers_by_affinity(
+                        tel,
+                        config.resource_type,
+                        config.min_vram_mb,
+                        worker_addresses=ips,
+                    )
+                    dashboard.reorder_nodes(
+                        ranked,
+                        max_nodes=config.max_nodes,
+                        telemetry_map=tel,
+                        resource_type=config.resource_type,
+                    )
+
+                worker_pool.set_on_worker_registered(_resort_discovery_nodes)
+                _resort_discovery_nodes()
+
                 fd = None
                 old_settings = None
                 if sys.stdin.isatty():
@@ -285,11 +309,19 @@ def run_master() -> None:
                         old_settings = None
 
                 try:
+                    last_connected_snapshot: list[str] | None = None
                     while True:
                         now = time.time()
                         remaining = int(max(0.0, deadline - now))
                         with worker_pool.lock:
                             connected_ips = list(worker_pool.connections.keys())
+
+                        if (
+                            last_connected_snapshot is None
+                            or connected_ips != last_connected_snapshot
+                        ):
+                            _resort_discovery_nodes()
+                            last_connected_snapshot = list(connected_ips)
 
                         remaining_str = (
                             f" ({remaining}s remaining)" if remaining < 30 else ""
@@ -361,6 +393,8 @@ def run_master() -> None:
                                 break
                         time.sleep(0.5)
                 finally:
+                    discovery_active = False
+                    worker_pool.set_on_worker_registered(None)
                     dashboard.set_prompt(None)
                     if fd is not None and old_settings is not None:
                         try:
