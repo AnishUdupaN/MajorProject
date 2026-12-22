@@ -72,7 +72,11 @@ def distribute_part_files_to_active_nodes(
     pending_transfers: list[tuple[str, str, socket.socket, str, int, str | None]] = []
 
     for node_index, worker_ip_address in enumerate(active_nodes, start=1):
-        part_filename = part_filename_for_node(node_index)
+        part_filename = part_filename_for_node(
+            node_index,
+            split_command=config.get_split_command() if config else "",
+            parts_directory=parts_directory,
+        )
         daemon = start_file_transfer_daemon(
             allocated_filenames=[part_filename],
             serve_directory=parts_directory,

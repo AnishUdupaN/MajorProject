@@ -74,14 +74,16 @@ def get_part_extension(
 ) -> str:
     """Infer part file extension (.webm, .mkv, .mp4) from split_command or existing part files."""
     if split_command:
-        match = re.search(r"part(?:%d|\d+)?(\.[a-zA-Z0-9]+)", split_command)
+        match = re.search(
+            r"part(?:\$\{?\w+\}?|%d|\d+)?(\.[a-zA-Z0-9]+)", split_command
+        )
         if match:
             return match.group(1)
 
     parts_path = Path(parts_directory)
     if parts_path.is_dir():
-        for item in parts_path.iterdir():
-            if item.is_file() and item.name.startswith("part"):
+        for item in sorted(parts_path.iterdir()):
+            if item.is_file() and item.name.startswith("part") and item.suffix:
                 return item.suffix
 
     return PART_FILENAME_SUFFIX
@@ -129,7 +131,7 @@ def build_split_command(
     input_video: Optional[str] = None,
     parts_directory: str = MASTER_INPUT_DIRECTORY,
 ) -> str:
-    """Fill split_command placeholders so ffmpeg produces exactly one part per active node."""
+    """Fill split_command placeholders so split produces one part per active node."""
     actual_input = resolve_input_video(split_command, input_video, parts_directory)
     if "{segment_times}" in split_command:
         duration_seconds = get_video_duration_seconds(actual_input)
@@ -142,6 +144,8 @@ def build_split_command(
     else:
         resolved_command = split_command
 
+    resolved_command = resolved_command.replace("{num_nodes}", str(active_node_count))
+    resolved_command = resolved_command.replace("{input}", actual_input)
     resolved_command = resolved_command.replace("{input_directory}", parts_directory)
     return resolved_command
 
@@ -157,10 +161,15 @@ def run_split_command(
     Path(parts_directory).mkdir(parents=True, exist_ok=True)
     actual_input = resolve_input_video(split_command, input_video, parts_directory)
 
-    if active_node_count == 1:
-        ext = get_part_extension(split_command, parts_directory)
+    ext = get_part_extension(split_command, parts_directory)
+    if (
+        active_node_count == 1
+        and "{segment_times}" in split_command
+        and Path(actual_input).suffix.lower() == ext.lower()
+    ):
         destination = Path(parts_directory) / part_filename_for_node(1, extension=ext)
-        shutil.copyfile(actual_input, destination)
+        if Path(actual_input).resolve() != destination.resolve():
+            shutil.copyfile(actual_input, destination)
         return
 
     resolved_command = build_split_command(
@@ -243,19 +252,45 @@ def write_filelist_txt(
 def build_merge_command(
     merge_command_template: str,
     output_directory: str = MASTER_OUTPUT_DIRECTORY,
+    active_node_count: int | None = None,
+    split_command: str = "",
 ) -> str:
     """Substitute placeholders in merge_command template."""
     resolved = merge_command_template.replace("{output_directory}", output_directory)
     resolved = resolved.replace("{filelist}", f"{output_directory}/filelist.txt")
+    if active_node_count is not None:
+        resolved = resolved.replace("{num_nodes}", str(active_node_count))
+        dir_path = Path(output_directory).resolve()
+        part_paths = [
+            shlex.quote(
+                str(
+                    dir_path
+                    / part_filename_for_node(
+                        index,
+                        split_command=split_command,
+                        parts_directory=output_directory,
+                    )
+                )
+            )
+            for index in range(1, active_node_count + 1)
+        ]
+        resolved = resolved.replace("{part_files}", " ".join(part_paths))
     return resolved
 
 
 def resolve_output_file(
     merge_command_template: str,
     output_directory: str = MASTER_OUTPUT_DIRECTORY,
+    active_node_count: int | None = None,
+    split_command: str = "",
 ) -> Path:
     """Resolve the merged output file path by checking the merge command or output directory."""
-    resolved_command = build_merge_command(merge_command_template, output_directory)
+    resolved_command = build_merge_command(
+        merge_command_template,
+        output_directory,
+        active_node_count=active_node_count,
+        split_command=split_command,
+    )
     out_dir_path = Path(output_directory).resolve()
 
     try:
@@ -275,16 +310,21 @@ def resolve_output_file(
 
     out_dir = Path(output_directory)
     if out_dir.is_dir():
-        for candidate in out_dir.glob("output.*"):
-            if candidate.is_file():
-                return candidate
-        for candidate in out_dir.iterdir():
-            if (
-                candidate.is_file()
-                and candidate.name != "filelist.txt"
-                and not candidate.name.startswith("part")
-            ):
-                return candidate
+        output_candidates = [
+            candidate for candidate in out_dir.glob("output.*") if candidate.is_file()
+        ]
+        if output_candidates:
+            return max(output_candidates, key=lambda p: p.stat().st_mtime)
+
+        other_candidates = [
+            candidate
+            for candidate in out_dir.iterdir()
+            if candidate.is_file()
+            and candidate.name != "filelist.txt"
+            and not candidate.name.startswith("part")
+        ]
+        if other_candidates:
+            return max(other_candidates, key=lambda p: p.stat().st_mtime)
 
     return Path(output_directory) / "output.mkv"
 
@@ -298,7 +338,12 @@ def run_merge_command(
     """Once all worker nodes finish, combine output parts into one final file."""
     print(PROGRESS_MERGING_FILES)
     write_filelist_txt(active_node_count, output_directory, split_command=split_command)
-    resolved_command = build_merge_command(merge_command_template, output_directory)
+    resolved_command = build_merge_command(
+        merge_command_template,
+        output_directory,
+        active_node_count=active_node_count,
+        split_command=split_command,
+    )
     command_parts = shlex.split(resolved_command)
 
     result = subprocess.run(
@@ -314,7 +359,12 @@ def run_merge_command(
             f"merge_command failed with exit code {result.returncode}:\n{result.stderr.strip()}"
         )
 
-    final_output_path = resolve_output_file(merge_command_template, output_directory)
+    final_output_path = resolve_output_file(
+        merge_command_template,
+        output_directory,
+        active_node_count=active_node_count,
+        split_command=split_command,
+    )
     if not final_output_path.is_file():
         raise FileNotFoundError(
             f"Merged output file not found at expected location: {final_output_path}"

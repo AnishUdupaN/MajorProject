@@ -8,6 +8,7 @@ import json
 import os
 import platform
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -15,7 +16,7 @@ import time
 from collections import namedtuple
 from pathlib import Path
 
-from core.constants import WORKER_DIRECTORY
+from core.constants import WORKER_BINARY_DIRECTORY, WORKER_DIRECTORY
 
 
 def get_num_cpus() -> int:
@@ -196,12 +197,48 @@ def detect_gpu_info() -> dict:
                     info["hw_encoders"].extend(
                         ["h264_videotoolbox", "hevc_videotoolbox"]
                     )
+                    vram_raw = (
+                        gpu.get("spdisplays_vram")
+                        or gpu.get("spdisplays_vram_shared")
+                        or ""
+                    )
+                    if isinstance(vram_raw, str) and vram_raw:
+                        m = re.search(
+                            r"([\d.]+)\s*(GB|MB|TB)", vram_raw, re.IGNORECASE
+                        )
+                        if m:
+                            val = float(m.group(1))
+                            unit = m.group(2).upper()
+                            if unit == "TB":
+                                info["vram_mb"] = int(val * 1024 * 1024)
+                            elif unit == "GB":
+                                info["vram_mb"] = int(val * 1024)
+                            else:
+                                info["vram_mb"] = int(val)
         except (
             FileNotFoundError,
             subprocess.TimeoutExpired,
             json.JSONDecodeError,
         ):
             pass
+        if info["vram_mb"] == 0:
+            try:
+                mem_res = subprocess.run(
+                    ["sysctl", "-n", "hw.memsize"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                )
+                if mem_res.returncode == 0 and mem_res.stdout.strip():
+                    mem_bytes = int(mem_res.stdout.strip())
+                    # Apple Silicon shares unified memory with GPU (~75% usable as VRAM)
+                    info["vram_mb"] = max(
+                        1, int((mem_bytes * 0.75) // (1024 * 1024))
+                    )
+                    if not info["gpu_name"]:
+                        info["gpu_name"] = "Apple Silicon GPU"
+            except (FileNotFoundError, subprocess.TimeoutExpired, ValueError):
+                pass
     try:
         result = subprocess.run(
             ["ffmpeg", "-hide_banner", "-encoders"],
@@ -396,6 +433,7 @@ def run_node_benchmark(custom_username: str | None = None) -> dict:
     }
 
     bench_data: dict | None = None
+    fallback_cache: dict | None = None
 
     # --- 1. Try loading from cache ---
     for cp in candidate_cache_files:
@@ -404,29 +442,82 @@ def run_node_benchmark(custom_username: str | None = None) -> dict:
                 with open(cp, "r") as _f:
                     _cached = json.load(_f)
                 if REQUIRED_BENCH_KEYS.issubset(_cached.keys()):
-                    bench_data = _cached
-                    print(f"[BENCHMARK] Loaded cached results from {cp}")
-                    break
+                    if _cached.get("source") == "python_fallback":
+                        if fallback_cache is None:
+                            fallback_cache = _cached
+                        print(
+                            f"[BENCHMARK] Found python_fallback cache in {cp}; will still check for native bench binary"
+                        )
+                    else:
+                        bench_data = _cached
+                        print(f"[BENCHMARK] Loaded cached results from {cp}")
+                        break
             except Exception as _e:
                 print(f"[BENCHMARK] Cache read from {cp} failed ({_e})")
 
-    # --- 2. Run binary if no valid cache ---
+    # --- 2. Run binary if no native cache ---
     if bench_data is None:
         sys_name = platform.system()
         os_folder = "macos" if sys_name == "Darwin" else "linux"
+        repo_root = Path(__file__).resolve().parent.parent
+        worker_bench_path = Path(WORKER_BINARY_DIRECTORY) / "benchmark" / os_folder / "bench"
         candidate_binaries = [
             Path("binaries") / "benchmark" / os_folder / "bench",
-            Path(__file__).resolve().parent.parent
-            / "binaries"
-            / "benchmark"
-            / os_folder
-            / "bench",
+            repo_root / "binaries" / "benchmark" / os_folder / "bench",
+            worker_bench_path,
+            repo_root / WORKER_BINARY_DIRECTORY / "benchmark" / os_folder / "bench",
         ]
         bench_binary = None
         for cb in candidate_binaries:
             if cb.is_file():
                 bench_binary = cb
                 break
+
+        if bench_binary is None:
+            bench_src = next(
+                (
+                    p
+                    for p in [
+                        worker_dir / "benchmark.c",
+                        repo_root / "worker" / "benchmark.c",
+                    ]
+                    if p.is_file()
+                ),
+                None,
+            )
+            compiler = (
+                shutil.which("clang") or shutil.which("cc")
+                if sys_name == "Darwin"
+                else shutil.which("gcc") or shutil.which("cc") or shutil.which("clang")
+            )
+            if bench_src is not None and compiler is not None:
+                try:
+                    worker_bench_path.parent.mkdir(parents=True, exist_ok=True)
+                    compile_res = subprocess.run(
+                        [
+                            compiler,
+                            "-O3",
+                            "-pthread",
+                            str(bench_src),
+                            "-ldl",
+                            "-o",
+                            str(worker_bench_path),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    if compile_res.returncode == 0 and worker_bench_path.is_file():
+                        print(
+                            f"[BENCHMARK] Compiled {bench_src} -> {worker_bench_path}"
+                        )
+                        bench_binary = worker_bench_path
+                    else:
+                        print(
+                            f"[BENCHMARK] Auto-compile failed (rc={compile_res.returncode}): {compile_res.stderr.strip()[:200]}"
+                        )
+                except Exception as _ce:
+                    print(f"[BENCHMARK] Auto-compile error: {_ce}")
 
         if bench_binary is not None:
             try:
@@ -454,10 +545,28 @@ def run_node_benchmark(custom_username: str | None = None) -> dict:
                             "[BENCHMARK] Binary output missing expected keys, falling back to Python benchmark"
                         )
                         bench_data = None
+                    else:
+                        bench_data["source"] = "binary"
                 else:
+                    arch_info = ""
+                    if sys_name == "Darwin":
+                        try:
+                            file_out = subprocess.run(
+                                ["file", str(bench_binary)],
+                                capture_output=True,
+                                text=True,
+                                timeout=5,
+                            )
+                            arch_info = f" | arch={file_out.stdout.strip()} (host={platform.machine()})"
+                        except Exception:
+                            arch_info = f" | host={platform.machine()}"
                     print(
-                        f"[BENCHMARK] Binary exited {result_proc.returncode}: {result_proc.stderr.strip()[:200]}"
+                        f"[BENCHMARK] Binary exited {result_proc.returncode}{arch_info}: {result_proc.stderr.strip()[:200]}"
                     )
+                    if sys_name == "Darwin" and result_proc.returncode == -9:
+                        print(
+                            f"[BENCHMARK] Hint: macOS killed unsigned/quarantined binary. Run: xattr -dr com.apple.quarantine {bench_binary} && codesign --force --sign - {bench_binary}"
+                        )
             except Exception as _e:
                 print(
                     f"[BENCHMARK] Binary failed ({_e}), falling back to Python benchmark"
@@ -465,19 +574,24 @@ def run_node_benchmark(custom_username: str | None = None) -> dict:
                 bench_data = None
         else:
             print(
-                f"[BENCHMARK] Binary not found at ./binaries/benchmark/{os_folder}/bench, using Python benchmark"
+                f"[BENCHMARK] Binary not found in binaries/benchmark/{os_folder}/bench or {worker_bench_path}, using Python benchmark"
             )
 
     # --- 3. Python fallback if binary failed/missing ---
     if bench_data is None:
-        print("[BENCHMARK] Running Python-based benchmark (slower)...")
-        bench_data = {
-            "single_core_score": round(benchmark_single_core(0.5), 1),
-            "multi_core_score": round(benchmark_multi_core(1.0), 1),
-            "gpu_score": float(gpu_info.get("vram_mb", 0)) * 10.0,
-            "ram_mb": _get_total_ram_mb(),
-            "vram_mb": gpu_info.get("vram_mb", 0),
-        }
+        if fallback_cache is not None:
+            print("[BENCHMARK] Reusing cached python_fallback benchmark results")
+            bench_data = fallback_cache
+        else:
+            print("[BENCHMARK] Running Python-based benchmark (slower)...")
+            bench_data = {
+                "single_core_score": round(benchmark_single_core(0.5), 1),
+                "multi_core_score": round(benchmark_multi_core(1.0), 1),
+                "gpu_score": float(gpu_info.get("vram_mb", 0)) * 10.0,
+                "ram_mb": _get_total_ram_mb(),
+                "vram_mb": gpu_info.get("vram_mb", 0),
+                "source": "python_fallback",
+            }
 
     # --- 4. Save cache for persistent access ---
     for save_path in [Path("benchmark.json"), worker_dir / "benchmark_results.json"]:
