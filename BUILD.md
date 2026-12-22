@@ -26,6 +26,9 @@ Compile for macOS:
 ```bash
 clang -O3 -pthread worker/benchmark.c -ldl -o binaries/benchmark/macos/bench
 chmod +x binaries/benchmark/macos/bench
+# Clear Gatekeeper quarantine and apply ad-hoc signature (required on Apple Silicon)
+xattr -dr com.apple.quarantine binaries/benchmark/macos/bench
+codesign --force --sign - binaries/benchmark/macos/bench
 ```
 
 ### Running and Verifying

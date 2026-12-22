@@ -157,7 +157,7 @@ Distributes animation rendering across machines using Blender's command-line int
 split_command = python3 -c "import shutil; [shutil.copy('{input_directory}/scene.blend', '{input_directory}/part%d.blend' % i) for i in range(1, 5)]"
 
 # Assemble rendered frame images into a movie file
-merge_command = ffmpeg -y -framerate 30 -i {output_directory}/frame_%%04d.png -c:v libx264 -pix_fmt yuv420p {output_directory}/render.mp4
+merge_command = ffmpeg -y -framerate 30 -i {output_directory}/frame_%04d.png -c:v libx264 -pix_fmt yuv420p {output_directory}/render.mp4
 
 max_nodes = 4
 resource_type = gpu
@@ -209,20 +209,20 @@ Compresses large raw files in parallel:
 
 ```ini
 [DEFAULT]
-split_command = split -n 4 -d {input_directory}/dump.bin {input_directory}/part
-merge_command = cat {output_directory}/part*.zst > {output_directory}/dump.bin.zst
+split_command = bash -c "split -n {num_nodes} -d {input_directory}/dump.bin {input_directory}/_chunk_ && i=1; for f in {input_directory}/_chunk_*; do mv \"\$f\" \"{input_directory}/part\${i}.bin\"; i=\$((i+1)); done"
+merge_command = bash -c "cat {part_files} > {output_directory}/dump.bin.zst"
 
 max_nodes = 4
 resource_type = multi_core
 
-execute_command = zstd -19 -T0 {input} -o {output_directory}/{output}.zst
+execute_command = zstd -19 -T0 {input} -o {output_directory}/{output}
 ```
 
 ---
 
 ## Configuration Settings
 
-You can adjust how nodes are chosen and managed inside the `[DEFAULT]` block of any config:
+You can adjust how nodes are chosen and managed inside the `[DEFAULT]` block of any config. Note that commands are executed directly without a shell (`shell=False`), so any command using pipes (`|`), redirects (`>`, `>>`), `&&`, or globs (`*`) must be wrapped in `bash -c "..."` or `python3 -c "..."`:
 
 | Key | Default | Description |
 |---|---|---|
