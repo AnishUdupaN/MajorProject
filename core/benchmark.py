@@ -662,9 +662,12 @@ def rank_workers_by_affinity(
         return {}
 
     def _is_low_battery(tel: dict) -> bool:
+        pct = tel.get("battery_pct", 100)
+        if pct is None:
+            pct = 100
         return (
             bool(tel.get("has_battery", False))
-            and tel.get("battery_pct", 100) < 20
+            and float(pct) < 20
             and not tel.get("is_plugged_in", True)
         )
 

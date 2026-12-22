@@ -223,6 +223,63 @@ class StatusDashboard:
             self.node_states.pop(node_ip, None)
             self._render_unlocked()
 
+    def reorder_nodes(
+        self,
+        ordered_keys: list[str],
+        max_nodes: int | None = None,
+        telemetry_map: dict[str, dict] | None = None,
+        resource_type: str = "multi_core",
+    ) -> None:
+        """Reorder node_states by rank and optionally update projected node_id/score metadata."""
+        rt = (resource_type or "multi_core").lower()
+        score_field = (
+            "gpu_score"
+            if rt == "gpu"
+            else "single_core_score"
+            if rt == "single_core"
+            else "multi_core_score"
+        )
+        with self.lock:
+            new_states: Dict[str, Dict[str, Any]] = {}
+            seen: set[str] = set()
+            all_keys = [k for k in ordered_keys if k in self.node_states]
+            for k in self.node_states:
+                if k not in all_keys:
+                    all_keys.append(k)
+
+            for idx, key in enumerate(all_keys, start=1):
+                if key in seen:
+                    continue
+                seen.add(key)
+                info = dict(self.node_states[key])
+                info["rank"] = idx
+                if max_nodes is not None:
+                    info["node_id"] = (
+                        f"node{idx}" if idx <= max_nodes else "spare"
+                    )
+                if telemetry_map is not None:
+                    tel = telemetry_map.get(key) or telemetry_map.get(
+                        key.split(":")[0], {}
+                    )
+                    if tel:
+                        info["score"] = float(tel.get(score_field, 0.0) or 0.0)
+                        info["score_type"] = score_field
+                        pct = tel.get("battery_pct", 100)
+                        if pct is None:
+                            pct = 100
+                        info["low_battery"] = (
+                            bool(tel.get("has_battery", False))
+                            and float(pct) < 20
+                            and not tel.get("is_plugged_in", True)
+                        )
+                        info["battery_pct"] = int(pct)
+                        info["has_battery"] = bool(tel.get("has_battery", False))
+                        info["is_plugged_in"] = bool(tel.get("is_plugged_in", True))
+                new_states[key] = info
+
+            self.node_states = new_states
+            self._render_unlocked()
+
     def render(self) -> None:
         with self.lock:
             self._render_unlocked()

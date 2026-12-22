@@ -84,9 +84,15 @@ class WorkerConnectionPool:
         self.worker_slot_counter: int = 1
         self.lock = threading.Lock()
         self.running = True
+        self._on_worker_registered = None
         self._shared_secret = get_shared_secret()
         self._thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._thread.start()
+
+    def set_on_worker_registered(self, callback) -> None:
+        """Register or clear a callback invoked after a worker joins."""
+        with self.lock:
+            self._on_worker_registered = callback
 
     def mark_killed(self, key: str) -> None:
         """Mark a worker key as permanently killed after failover so reconnects are rejected."""
@@ -306,6 +312,12 @@ class WorkerConnectionPool:
                             f"Node {node_key} {msg_action} ({node_id})",
                             timeout_seconds=5,
                         )
+                    callback = self._on_worker_registered
+                if callback is not None:
+                    try:
+                        callback()
+                    except Exception:
+                        pass
             except Exception:
                 pass
 

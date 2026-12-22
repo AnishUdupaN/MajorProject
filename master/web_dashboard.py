@@ -511,7 +511,11 @@ function render(data) {
 
   // -- nodes table
   const tbody = document.getElementById('nodes-tbody');
-  const entries = Object.entries(data.node_states || {});
+  const entries = Object.entries(data.node_states || {}).sort((a, b) => {
+    const ra = a[1].rank ?? Number.MAX_SAFE_INTEGER;
+    const rb = b[1].rank ?? Number.MAX_SAFE_INTEGER;
+    return ra - rb;
+  });
   if (entries.length === 0) {
     tbody.innerHTML = `<tr><td colspan="6" style="color:var(--subtext);text-align:center;padding:14px">Waiting for worker connections…</td></tr>`;
   } else {
@@ -519,6 +523,14 @@ function render(data) {
       const displayIp = (s.hostname && s.username)
         ? `${ip}<br><small style="color:var(--subtext)">${esc(s.username)}@${esc(s.hostname)}</small>`
         : esc(ip);
+
+      let deviceLabel = esc(s.node_id);
+      if (s.score != null) {
+        deviceLabel += `<br><small style="color:var(--subtext)">${Number(s.score).toFixed(1)}</small>`;
+      }
+      if (s.low_battery) {
+        deviceLabel += ` <small style="color:var(--red)" title="Low battery (&lt;20%, unplugged)">LOW ${esc(s.battery_pct)}%</small>`;
+      }
 
       let progress = '—';
       if (s.pct != null) {
@@ -535,7 +547,7 @@ function render(data) {
 
       return `<tr>
         <td>${displayIp} ${connIcon}</td>
-        <td>${esc(s.node_id)}</td>
+        <td>${deviceLabel}</td>
         <td class="${cls}">${esc(s.state)}</td>
         <td>${esc(s.filename)}</td>
         <td>${flag('R', s.receiving)}${flag('E', s.executing)}${flag('S', s.sending)}</td>
